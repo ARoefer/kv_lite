@@ -401,3 +401,12 @@ The controller is meant to be used in a velocity-based control scheme in which t
 $$y^* = \min_{y} \frac{1}{2} y^T P(x) y + q(x)^Ty \quad \text{s.t.}\quad G(x)y \leq h(x), \quad A(x) y = b, \quad lb \leq y \leq ub$$
 
 While the form is a standard QP, it is noteworthy that all the constants are parameterized over the observation $x$. The `OPController` class automatically encodes given objectives into expressions for this QP.
+
+### Hard constraints
+
+All constraints of the controlled robot (`URDFObject.all_constraints`, or the `constraints` argument) are imposed as hard constraints on the QP. Each constraint $lb(x) \leq c \leq ub(x)$ is linearized in the commanded velocities $\dot{q}$:
+
+- Position-level constraints $c(q)$ are projected over the horizon $\Delta t$ given by `position_integration_factor`: $\frac{lb - c}{\Delta t} \leq J_q \dot{q} \leq \frac{ub - c}{\Delta t}$. Without a horizon they are ignored with a warning.
+- Velocity-level constraints $c(q, \dot{q})$ must be affine in $\dot{q}$, with controlled positions appearing only in the coefficients as in $J(q)\dot{q}$: $(lb - c|_{\dot{q}=0}) \leq J_{\dot{q}} \dot{q} \leq (ub - c|_{\dot{q}=0})$, with the margins scaled by `vel_bound_scale`.
+
+The margins are clamped so that $\dot{q} = 0$ is always admissible: past a limit, the robot may not move further out, but is not forced back. Constraints on a single control become the bounds $lb, ub$. Multiple bounds on the same control are intersected. All other constraints become rows of $G, h$. Symbols in a constraint which are not controlled are read from the observation, velocities of uncontrolled symbols are assumed to be zero.

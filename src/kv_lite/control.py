@@ -1,8 +1,10 @@
-import numpy as np
+import numpy    as np
+import warnings
 
 from dataclasses import dataclass
 from enum        import Enum
 from functools   import cached_property
+from pathlib     import Path
 
 try:
     from qpsolvers   import solve_qp
@@ -11,8 +13,16 @@ except ModuleNotFoundError as NO_QPSOLVERS:
     solve_qp = None
 
 
-from . import spatial as kv
-from . import urdf
+from .       import spatial as kv
+from .       import urdf
+from .model  import Constraint
+
+
+# Numeric stand-in for unbounded margins, keeps G/h and lb/ub finite for the solvers
+_INF_BOUND = 1e6
+
+# Returned by `_linearize_constraint` for position-level constraints when no horizon is given
+_NEEDS_HORIZON = object()
 
 class ObjectiveTypes(Enum):
     EQUALITY=0
@@ -92,6 +102,138 @@ def _build_objective_matrix(objectives : dict[str, Objective],
     return M, V, objective_ranges, soft_dims, diag_weights
 
 
+def _is_zero(e) -> bool:
+    return e.is_zero if isinstance(e, kv.KVExpr) else e == 0
+
+
+def _linearize_constraint(name            : str | Path,
+                          constraint      : Constraint,
+                          control_symbols : list[kv.KVSymbol],
+                          horizon         : float | None,
+                          vel_bound_scale : float) -> tuple[kv.KVArray, kv.KVExpr, kv.KVExpr] | object | None:
+    """Linearizes `lb <= expr <= ub` in the control velocities x as `lo <= J x <= hi`.
+
+    Position-level constraints `c(q)` are projected over `horizon` seconds: J = dc/dq,
+    lo = (lb - c) / horizon, hi = (ub - c) / horizon.
+    Velocity-level constraints `c(q, q_dot)` must be affine in the controlled velocities, and controlled
+    positions may only appear in the coefficients of the velocities, as in a tangent `J(q) q_dot`:
+    J = dc/dq_dot, lo = (lb - c|q_dot=0) * vel_bound_scale, hi = (ub - c|q_dot=0) * vel_bound_scale.
+    Velocities of uncontrolled symbols are assumed to be zero. All other symbols are parameters
+    which are read from the observation.
+
+    Returns:
+        (J, lo, hi) with J of shape (len(control_symbols),), None if the constraint
+        is not influenced by the controls, or `_NEEDS_HORIZON` for a position-level
+        constraint without a horizon.
+
+    Raises:
+        NotImplementedError: For constraints on accelerations or higher derivatives, velocity
+                             constraints which are not affine in the controlled velocities, or
+                             which contain controlled positions outside of the velocity coefficients.
+    """
+    expr = constraint.expr
+    if not kv.is_symbolic(expr):
+        return None
+
+    vel_symbols = [s.derivative() for s in control_symbols]
+    vel_set     = set(vel_symbols)
+
+    if len(higher:=[s for s in expr.symbols if s.type > kv.KVSymbol.TYPE_VELOCITY]) > 0:
+        raise NotImplementedError(f'Constraint {name} is defined over derivatives beyond velocity: {higher}')
+
+    if len(uncontrolled_vel:=[s for s in expr.symbols if s.type == kv.KVSymbol.TYPE_VELOCITY and s not in vel_set]) > 0:
+        expr = expr.substitute({s: 0 for s in uncontrolled_vel})
+
+    # Constraint is formulated over velocities
+    if len(expr.symbols & vel_set) > 0:
+        J = expr.jacobian(vel_symbols).reshape((-1,))
+        if len(J.symbols & vel_set) > 0:
+            raise NotImplementedError(f'Constraint {name} is not affine in the controlled velocities.')
+        c0     = expr.substitute({s: 0 for s in vel_symbols})
+        if kv.is_symbolic(c0) and len(c0.symbols & set(control_symbols)) > 0:
+            raise NotImplementedError(f'Constraint {name} mixes controlled positions and velocities outside of a tangent J(q) q_dot.')
+        lo, hi = (constraint.lb - c0) * vel_bound_scale, (constraint.ub - c0) * vel_bound_scale
+    # Constraint is formulated over positions
+    elif len(expr.symbols & set(control_symbols)) > 0:
+        if horizon is None:
+            return _NEEDS_HORIZON
+        J      = expr.jacobian(control_symbols).reshape((-1,))
+        lo, hi = (constraint.lb - expr) / horizon, (constraint.ub - expr) / horizon
+    else:
+        return None
+
+    if all(_is_zero(e) for e in J):
+        return None
+    return J, lo, hi
+
+
+@dataclass
+class _ConstraintSet:
+    """Hard constraints `lo(q) <= J(q) x <= hi(q)` on the controls, split into box bounds
+       on single controls and general rows for G/h.
+    """
+    box_idx     : np.ndarray        # Index of the bounded control per box row
+    box_gain    : np.ndarray        # Constant coefficient `a` of `lo <= a * x_i <= hi`
+    box_margins : kv.KVArray | None # (n_box, 2) [lo, hi]
+    row_J       : kv.KVArray | None # (n_rows, n_controls)
+    row_margins : kv.KVArray | None # (n_rows, 2) [lo, hi]
+
+    @property
+    def symbols(self) -> set[kv.Symbol]:
+        return set().union(*[a.symbols for a in (self.box_margins, self.row_J, self.row_margins) if a is not None])
+
+    def eval_box(self, q_obs : dict[kv.Symbol, float]) -> tuple[np.ndarray, np.ndarray]:
+        """Velocity bounds (lo, hi) for the controls in `box_idx` with margins clamped to keep x = 0 feasible."""
+        m      = np.clip(self.box_margins(q_obs), -_INF_BOUND, _INF_BOUND)
+        lo, hi = np.minimum(m[:, 0], 0) / self.box_gain, np.maximum(m[:, 1], 0) / self.box_gain
+        return np.minimum(lo, hi), np.maximum(lo, hi)
+
+    def eval_rows(self, q_obs : dict[kv.Symbol, float], n_x : int) -> tuple[np.ndarray, np.ndarray]:
+        """Rows (G, h) of `G x <= h` over the full decision vector of size `n_x`, margins clamped as in `eval_box`."""
+        J      = self.row_J(q_obs)
+        m      = np.clip(self.row_margins(q_obs), -_INF_BOUND, _INF_BOUND)
+        G      = np.zeros((2 * len(J), n_x))
+        G[:len(J), :J.shape[1]] =  J
+        G[len(J):, :J.shape[1]] = -J
+        return G, np.hstack((np.maximum(m[:, 1], 0), -np.minimum(m[:, 0], 0)))
+
+
+def _build_constraint_set(constraints     : dict[str | Path, Constraint],
+                          control_symbols : list[kv.KVSymbol],
+                          horizon         : float | None,
+                          vel_bound_scale : float) -> _ConstraintSet:
+    """Linearizes all constraints and sorts them into box bounds and general rows.
+       A constraint is a box bound if its Jacobian has a single, constant non-zero entry.
+    """
+    box_idx, box_gain, box_margins = [], [], []
+    row_J, row_margins             = [], []
+    ignored                        = []
+    for name, c in constraints.items():
+        if (lin:=_linearize_constraint(name, c, control_symbols, horizon, vel_bound_scale)) is None:
+            continue
+        if lin is _NEEDS_HORIZON:
+            ignored.append(str(name))
+            continue
+        J, lo, hi = lin
+        nz        = [i for i, e in enumerate(J) if not _is_zero(e)]
+        if len(nz) == 1 and not kv.is_symbolic(J[nz[0]]):
+            box_idx.append(nz[0])
+            box_gain.append(float(J[nz[0]]))
+            box_margins.append([lo, hi])
+        else:
+            row_J.append(J)
+            row_margins.append([lo, hi])
+
+    if len(ignored) > 0:
+        warnings.warn(f'No position_integration_factor given. Ignoring position-level constraints: {", ".join(ignored)}')
+
+    return _ConstraintSet(box_idx     = np.asarray(box_idx, dtype=int),
+                          box_gain    = np.asarray(box_gain, dtype=float),
+                          box_margins = kv.array(box_margins) if len(box_margins) > 0 else None,
+                          row_J       = kv.vstack(row_J)      if len(row_J) > 0       else None,
+                          row_margins = kv.array(row_margins) if len(row_margins) > 0 else None)
+
+
 class QPController:
     def __init__(self, robot : urdf.URDFObject,
                        objectives : dict[str, Objective],
@@ -104,7 +246,8 @@ class QPController:
                        regularization_weight : dict[kv.Symbol, float] | float=None,
                        regularization_target : dict[kv.Symbol, float]=None,
                        lambda_damping : float=0,
-                       solver : str='daqp'):
+                       solver : str='daqp',
+                       constraints : dict[str | Path, Constraint]=None):
         """Instantiates a new QP-controller. 
 
         Args:
@@ -121,8 +264,9 @@ class QPController:
                                                 curde acceleration limit. Defaults to None.
             vel_bound_scale (float, optional): Overall scaling factor to limit the maximum velocity. Defaults to 1.0.
             position_integration_factor (float, optional): Expected time in seconds between updates.
-                                                           If given, reduces the velocity commands to not overshoot
-                                                           the position limits in this horizon. Defaults to None.
+                                                           If given, position-level constraints are linearized over
+                                                           this horizon so the velocity commands do not overshoot them.
+                                                           Without it, position-level constraints are ignored. Defaults to None.
             regularization_weight (dict[kv.Symbol, float] | float, optional): Enables a regularization towards a target
                                                                               position. Defaults to None.
             regularization_target (dict[kv.Symbol, float], optional): Overrides default regularization target which is
@@ -131,6 +275,11 @@ class QPController:
                                               the last generated command. Defaults to 0.
             solver (str, optional): Name of the solver to use. Can be anything
                                     that can be loaded from `qpsolvers`. Defaults to 'daqp'.
+            constraints (dict[str | Path, Constraint], optional): Constraints imposed as hard constraints on the QP.
+                                                                  Constraints on a single control become bounds, all
+                                                                  others rows of G. Margins to the bounds are clamped
+                                                                  so that a zero command is always admissible.
+                                                                  Defaults to `robot.all_constraints`.
 
         Raises:
             ImportError: When `qpsolvers` is not installed.
@@ -195,6 +344,11 @@ class QPController:
             self._x_limits = np.vstack([self._q_vel_limits, [[-1e6, 1e6]]*extra_dims])
         else:
             self._x_limits = self._q_vel_limits.copy()
+
+        self._constraints = _build_constraint_set(robot.all_constraints if constraints is None else constraints,
+                                                  control_symbols,
+                                                  position_integration_factor,
+                                                  vel_bound_scale)
 
         self._regularization_weight = regularization_weight
         if regularization_weight is not None:
@@ -283,16 +437,18 @@ class QPController:
         else:
             limits = self._x_limits
 
-        if self._position_integration_factor is not None:
-            # Velocity that closes the gap to each position limit within one horizon. Inside the
-            # limits it tightens the bound towards the nearer limit. Past a limit the gap is
-            # clamped at zero, so the joint may not move further out but is never forced back,
-            # which keeps lower bound <= 0 <= upper bound and the QP feasible.
-            n             = len(self._control_symbols)
-            limits        = limits.copy()
-            pos_limit_gap = (self._q_pos_limits - q_pos[:, None]) / self._position_integration_factor
-            limits[:n, 0] = np.maximum(limits[:n, 0], np.minimum(pos_limit_gap[:, 0], 0.0))
-            limits[:n, 1] = np.minimum(limits[:n, 1], np.maximum(pos_limit_gap[:, 1], 0.0))
+        if self._constraints.box_margins is not None:
+            # Intersects the bounds with all box constraints. Their margins are clamped at zero,
+            # so past a limit a control may not move further out but is never forced back.
+            limits         = limits.copy()
+            box_lo, box_hi = self._constraints.eval_box(q_obs)
+            np.maximum.at(limits[:, 0], self._constraints.box_idx, box_lo)
+            np.minimum.at(limits[:, 1], self._constraints.box_idx, box_hi)
+
+        if self._constraints.row_J is not None:
+            G_c, h_c = self._constraints.eval_rows(q_obs, len(self._x_limits))
+            G        = G_c if G is None else np.vstack((G, G_c))
+            h        = h_c if h is None else np.hstack((h, h_c))
 
         x_dot = solve_qp(P=P, q=q,
                          A=A, b=b, G=G, h=h,
@@ -326,5 +482,6 @@ class QPController:
                 | (self._costs.symbols if self._costs is not None else set())
                 | (self._b.symbols if self._b is not None else set())
                 | (self._h.symbols if self._h is not None else set())
+                | self._constraints.symbols
         )
                 

@@ -187,27 +187,26 @@ class URDFObject():
                 acc.update(j.position.symbols)
         return list(acc)
     
+    def _symbol_limits(self, symbols : list[gm.KVSymbol]) -> gm.KVArray:
+        """(n, 2) bounds of constraints directly on each symbol, i.e. `lb <= s <= ub`.
+           Of multiple such constraints, the one with the fewest symbolic bounds is chosen.
+           Symbols without such a constraint are unbounded.
+        """
+        lim = gm.ones((len(symbols), 2))
+        lim[:, 0] *= -1
+        lim *= gm.np.inf
+
+        for x, s in enumerate(symbols):
+            direct = [c for c in self._model.get_constraints([s]).values() if gm.is_symbolic(c.expr) and (c.expr - s).is_zero]
+            if len(direct) > 0:
+                low, high, _ = min(direct, key=lambda c: int(gm.is_symbolic(c.lb)) + int(gm.is_symbolic(c.ub)))
+                lim[x] = low, high
+        lim.setflags(write=False)
+        return lim
+
     @cached_property
     def q_limit(self) -> gm.KVArray:
-        q_lim = gm.ones((len(self.q), 2))
-        q_lim[:, 0] *= -1
-        q_lim *= gm.np.inf
-
-        for x, j in enumerate(self.q):
-            constraints = self._model.get_constraints([j])
-            if len(constraints) > 0:
-                most_constant_constraint = None
-                score = 3
-                for c in constraints.values():
-                    s = int(gm.is_symbolic(c.lb)) + int(gm.is_symbolic(c.ub))
-                    if s < score:
-                        most_constant_constraint = c
-                        score = s
-
-                low, high, _ = most_constant_constraint
-                q_lim[x] = low, high
-        q_lim.setflags(write=False)
-        return q_lim
+        return self._symbol_limits(self.q)
 
     @cached_property
     def q_dot(self) -> list[gm.KVSymbol]:
@@ -215,26 +214,13 @@ class URDFObject():
 
     @cached_property
     def q_dot_limit(self) -> gm.KVArray:
-        q_lim = gm.ones((len(self.q_dot), 2))
-        q_lim[:, 0] *= -1
-        q_lim *= gm.np.inf
+        return self._symbol_limits(self.q_dot)
 
-        for x, j in enumerate(self.q_dot):
-            constraints = self._model.get_constraints([j])
-            if len(constraints) > 0:
-                most_constant_constraint = None
-                score = 3
-                for c in constraints.values():
-                    s = int(gm.is_symbolic(c.lb)) + int(gm.is_symbolic(c.ub))
-                    if s < score:
-                        most_constant_constraint = c
-                        score = s
+    @property
+    def all_constraints(self) -> dict[Path, Constraint]:
+        """All model constraints involving a joint position or velocity of this object, by name."""
+        return self._model.get_constraints(self.q + self.q_dot)
 
-                low, high, _ = most_constant_constraint
-                q_lim[x] = low, high
-        q_lim.setflags(write=False)
-        return q_lim
-    
     def make_full_joint_dict(self, partial_state : dict[str, float]) -> dict[gm.KVSymbol, float]:
         """Turns a partial joint state given only by joint names into a full state over
            all joint position symbols. The unknown position values are set to the

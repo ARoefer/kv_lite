@@ -267,6 +267,11 @@ for _ in range(100):
   `position_integration_factor` (seconds per tick; shrinks commands so position limits aren't
   overshot), `regularization_weight`/`regularization_target` (nullspace posture),
   `lambda_damping` (regularise toward the previous command), `solver='daqp'` (any `qpsolvers` name).
+- **Hard constraints:** every constraint from `robot.all_constraints` (or the `constraints=` dict) is
+  linearized into the QP. Single-control constraints → `lb`/`ub` (intersected), others → rows of
+  `G`/`h`. Position-level ones need `position_integration_factor`, otherwise they are skipped with a
+  warning. Velocity-level ones must be affine in `q̇` with controlled positions only in the
+  coefficients (`J(q) q̇`); others and acceleration-level ones raise `NotImplementedError`. Margins are clamped at 0, so `x = 0` is always admissible.
 - `ctrl.is_satisfied(tol)` tests the magnitude of the **last command**, not the residual error, so it
   reads False while the controller is still converging and True when it has stalled for any reason.
 - Introspection: `ctrl.eval_objectives(q)`, `ctrl.last_objective_costs()`, `ctrl.symbols`,
